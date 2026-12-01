@@ -1,0 +1,149 @@
+# Сборка Windows Terminal без зависаний при смене раскладки (microsoft/terminal#11522).
+# Берёт официальные исходники Microsoft по тегу, меняет одну строку (патч Skydev0h),
+# собирает портативную версию и выкладывает её архивом в "Artifacts" этого запуска.
+
+name: Build Windows Terminal (no layout lag)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Версия Windows Terminal (тег в microsoft/terminal)"
+        required: true
+        default: "v1.25.3131.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      WT_TAG: ${{ inputs.tag }}
+
+    steps:
+      - name: Free space and build folder
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[int]($_.Free/1073741824)}}
+          $cFree = (Get-PSDrive C).Free
+          $dFree = 0
+          $d = Get-PSDrive D -ErrorAction SilentlyContinue
+          if ($d) { $dFree = $d.Free }
+          if ($cFree -ge 32212254720 -or $cFree -ge $dFree) { $root = 'C:\wtb' } else { $root = 'D:\wtb' }
+          if ([Math]::Max($cFree, $dFree) -lt 21474836480) { throw 'Less than 20 GB free on the runner' }
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          "WTB=$root" >> $env:GITHUB_ENV
+          Write-Host "Build folder: $root"
+
+      - name: Visual Studio 2026 (install Build Tools only if missing)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $sdkTool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\MakeAppx.exe"
+          function Find-Vs2026 {
+            $p = & $vswhere -latest -products * -version '[18.0,19.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($p) { return ([string]($p | Select-Object -First 1)).Trim() }
+            return $null
+          }
+          function Test-Ready([string]$vs) {
+            return ($vs -and (Test-Path (Join-Path $vs 'MSBuild\Microsoft\DesktopBridge\Microsoft.DesktopBridge.targets')) -and (Test-Path $sdkTool))
+          }
+          $vs = Find-Vs2026
+          if (-not (Test-Ready $vs)) {
+            Write-Host 'Visual Studio 2026 with the needed parts not found, installing Build Tools 2026...'
+            $boot = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
+            Invoke-WebRequest -Uri 'https://aka.ms/vs/18/stable/vs_buildtools.exe' -OutFile $boot
+            $vsArgs = @('--quiet', '--wait', '--norestart', '--nocache',
+              '--add', 'Microsoft.VisualStudio.Workload.VCTools',
+              '--add', 'Microsoft.VisualStudio.Workload.UniversalBuildTools',
+              '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+              '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100',
+              '--add', 'Microsoft.VisualStudio.ComponentGroup.UWP.VC.BuildTools',
+              '--add', 'Microsoft.Net.Component.4.7.2.TargetingPack')
+            $p = Start-Process -FilePath $boot -ArgumentList $vsArgs -PassThru
+            $null = $p.Handle
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "Build Tools install failed with code $($p.ExitCode)" }
+            $vs = Find-Vs2026
+          }
+          if (-not (Test-Ready $vs)) { throw 'Visual Studio 2026 is still not ready' }
+          Write-Host "Using Visual Studio: $vs"
+          "VSPATH=$vs" >> $env:GITHUB_ENV
+
+      - name: Official Microsoft source
+        run: |
+          git -c advice.detachedHead=false clone --depth 1 --branch $env:WT_TAG https://github.com/microsoft/terminal.git "$env:WTB\src"
+          if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
+          git -C "$env:WTB\src" log -1 --format='Commit: %H  %ad  %s' --date=short
+
+      - name: Patch (exactly one line, shown below)
+        run: |
+          $file = "$env:WTB\src\src\cascadia\TerminalApp\AppLogic.cpp"
+          $text = [IO.File]::ReadAllText($file)
+          $call = 'ReloadSettingsThrottled();'
+          $patched = '// ReloadSettingsThrottled(); // GH#11522: no settings reload on keyboard layout change'
+          $i = $text.IndexOf('make_self<LanguageProfileNotifier>', [StringComparison]::Ordinal)
+          if ($i -lt 0) { throw 'Patch site not found' }
+          $j = $text.IndexOf($call, $i, [StringComparison]::Ordinal)
+          $end = $text.IndexOf('});', $i, [StringComparison]::Ordinal)
+          if ($j -lt 0 -or $end -lt 0 -or $j -gt $end) { throw 'Code around the patch site is different, refusing to patch' }
+          $new = $text.Substring(0, $j) + $patched + $text.Substring($j + $call.Length)
+          [IO.File]::WriteAllText($file, $new, (New-Object Text.UTF8Encoding($false)))
+          git -C "$env:WTB\src" --no-pager diff --stat
+          git -C "$env:WTB\src" --no-pager diff
+
+      - name: vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git "$env:WTB\vcpkg"
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg clone failed' }
+          & "$env:WTB\vcpkg\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+
+      - name: Build
+        run: |
+          Import-Module (Join-Path $env:VSPATH 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $env:VSPATH -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+          $env:VCPKG_ROOT = "$env:WTB\vcpkg"
+          $env:VCPKG_DISABLE_METRICS = '1'
+          Set-Location "$env:WTB\src"
+          & .\dep\nuget\nuget.exe restore OpenConsole.slnx -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'NuGet restore (solution) failed' }
+          & .\dep\nuget\nuget.exe restore dep\nuget\packages.config -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'NuGet restore (packages.config) failed' }
+          & msbuild.exe OpenConsole.slnx /t:Terminal\CascadiaPackage /p:Configuration=Release /p:Platform=x64 `
+            /p:AppxPackageSigningEnabled=false /p:AppxSymbolPackageEnabled=false /p:WindowsTerminalBranding=Release `
+            "/p:VcpkgRoot=$env:WTB\vcpkg" /p:CL_MPCount=4 /m:2 /nr:false /nologo /v:m "/bl:$env:WTB\build.binlog"
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+
+      - name: Portable package
+        run: |
+          Set-Location "$env:WTB\src"
+          $pkgDir = 'src\cascadia\CascadiaPackage\AppPackages'
+          $msix = Get-ChildItem -Path $pkgDir -Recurse -Filter 'CascadiaPackage*.msix' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $xaml = Get-ChildItem -Path $pkgDir -Recurse -Filter 'Microsoft.UI.Xaml*.appx' | Where-Object { $_.FullName -match '\\Dependencies\\x64\\' } | Select-Object -First 1
+          if (-not $msix -or -not $xaml) { throw 'Built package not found' }
+          $out = "$env:WTB\out"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          & .\build\scripts\New-UnpackagedTerminalDistribution.ps1 -TerminalAppX $msix.FullName -XamlAppX $xaml.FullName -Destination $out -PortableMode | Out-Null
+          $zip = Get-ChildItem -Path $out -Filter '*.zip' | Select-Object -First 1
+          if (-not $zip) { throw 'Portable zip was not produced' }
+          $art = "$env:WTB\artifact"
+          New-Item -ItemType Directory -Force -Path $art | Out-Null
+          tar -xf $zip.FullName -C $art
+          $app = Get-ChildItem -Path $art -Directory | Select-Object -First 1
+          if (-not (Test-Path (Join-Path $app.FullName 'WindowsTerminal.exe'))) { throw 'WindowsTerminal.exe missing' }
+          if (-not (Test-Path (Join-Path $app.FullName '.portable'))) { Set-Content -Path (Join-Path $app.FullName '.portable') -Value '' }
+          Get-FileHash (Join-Path $app.FullName 'WindowsTerminal.exe'), (Join-Path $app.FullName 'TerminalApp.dll') | Format-Table Hash, Path -AutoSize
+          "APPDIR=$($app.FullName)" >> $env:GITHUB_ENV
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: WindowsTerminal-NoLag-${{ inputs.tag }}
+          path: ${{ env.APPDIR }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
